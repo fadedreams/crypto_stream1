@@ -5,21 +5,28 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"time"
 
-	pb "appwg1/grpcgen"
 	"github.com/influxdata/influxdb-client-go/v2"
+	"github.com/joho/godotenv"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
+
+	pb "appwg1/grpcgen"
 )
 
 func initInfluxDB() influxdb2.Client {
-	return influxdb2.NewClient("http://localhost:8086", "esEMJBDi4oaUkBMFN0NIhUHAld0CJDLE93-S_mZRUa5oW_kJnqZZ65U-Vu3r75dB-XaiMWpbPNvtQtbMB0uQTg==")
+	influxDBURL := os.Getenv("INFLUXDB_URL")
+	influxDBToken := os.Getenv("INFLUXDB_TOKEN")
+	return influxdb2.NewClient(influxDBURL, influxDBToken)
 }
 
 func writeToInfluxDB(client influxdb2.Client, quote *pb.Quote) {
-	writeAPI := client.WriteAPI("org1", "bucket1")
+	influxDBOrg := os.Getenv("INFLUXDB_ORG")
+	influxDBBucket := os.Getenv("INFLUXDB_BUCKET")
+	writeAPI := client.WriteAPI(influxDBOrg, influxDBBucket)
 	p := influxdb2.NewPointWithMeasurement("quotes").
 		AddTag("symbol", quote.SymbolId).
 		AddField("ask_price", quote.AskPrice).
@@ -63,16 +70,23 @@ func init() {
 }
 
 func main() {
+	err := godotenv.Load()
+	if err != nil {
+		log.Fatalf("Error loading .env file: %v", err)
+	}
+
 	go func() {
 		http.Handle("/metrics", promhttp.Handler())
-		log.Println("Metrics server is running on :8080")
-		log.Fatal(http.ListenAndServe(":8080", nil))
+		metricsServerPort := os.Getenv("METRICS_SERVER_PORT")
+		log.Printf("Metrics server is running on %s", metricsServerPort)
+		log.Fatal(http.ListenAndServe(metricsServerPort, nil))
 	}()
 
 	influxDBClient := initInfluxDB()
 	defer influxDBClient.Close()
 
-	conn, err := grpc.Dial("localhost:50051", grpc.WithInsecure())
+	grpcServerAddress := os.Getenv("GRPC_SERVER_ADDRESS")
+	conn, err := grpc.Dial(grpcServerAddress, grpc.WithInsecure())
 	if err != nil {
 		log.Fatalf("did not connect: %v", err)
 	}

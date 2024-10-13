@@ -1,0 +1,46 @@
+version: '3.8'
+services:
+  prometheus:
+    image: prom/prometheus
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+
+  influxdb:
+    image: influxdb
+    container_name: influxdb
+    ports:
+      - "8086:8086"
+    volumes:
+      - influxdb_data:/var/lib/influxdb
+
+  nats:
+    image: nats:latest
+    container_name: nats
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    command: 
+      - "--jetstream"
+      - "--store_dir=/data"
+      - "--port=4222"
+      - "--http_port=8222"
+    volumes:
+      - nats_data:/data
+
+  # app:
+  #   build: .
+  #   container_name: app
+  #   ports:
+  #     - "50051:50051"
+  #     - "8085:8085"
+  #   depends_on:
+  #     - nats
+
+volumes:
+  influxdb_data:
+  nats_data:

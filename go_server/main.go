@@ -341,7 +341,7 @@ func main() {
 		NatsUrls:        []string{"nats://localhost:4222", "nats://nats:4222"},
 		GrpcPort:        ":50051",
 		GrpcWebPort:     ":8085",
-		PrometheusPort:  ":9090",
+		PrometheusPort:  ":9091",
 		StreamName:      "QUOTES",
 		ConsumerName:    "crypto-stream-consumer",
 		ConsumerDurable: "crypto-stream-durable",
@@ -509,3 +509,4 @@ func startGRPCWebServer(grpcServer *grpc.Server, port string, logger *zap.Sugare
 		logger.Fatalw("failed to serve gRPC-Web", "error", err)
 	}
 }
+

@@ -20,8 +20,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
+	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
 )
 
 type Config struct {
@@ -46,10 +49,25 @@ type Server struct {
 	metrics         *Metrics
 }
 
+// RateLimiter wraps the rate limiting functionality
+type RateLimiter struct {
+	limiter *rate.Limiter
+	logger  *zap.SugaredLogger
+}
+
+// NewRateLimiter creates a new rate limiter with specified requests per second
+func NewRateLimiter(rps float64, burst int, logger *zap.SugaredLogger) *RateLimiter {
+	return &RateLimiter{
+		limiter: rate.NewLimiter(rate.Limit(rps), burst),
+		logger:  logger,
+	}
+}
+
 type Metrics struct {
 	QuotesReceived      prometheus.Counter
 	QuotesSent          prometheus.Counter
 	WebSocketReconnects prometheus.Counter
+	RateLimitExceeded   prometheus.Counter
 }
 
 func NewMetrics() *Metrics {
@@ -65,6 +83,10 @@ func NewMetrics() *Metrics {
 		WebSocketReconnects: promauto.NewCounter(prometheus.CounterOpts{
 			Name: "websocket_reconnects_total",
 			Help: "The total number of WebSocket reconnection attempts",
+		}),
+		RateLimitExceeded: promauto.NewCounter(prometheus.CounterOpts{
+			Name: "rate_limit_exceeded_total",
+			Help: "The total number of times the rate limit was exceeded",
 		}),
 	}
 }
@@ -350,8 +372,29 @@ func setupJetStream(nc *nats.Conn, config *Config, logger *zap.SugaredLogger) (n
 	return js, nil
 }
 
+// StreamServerInterceptor returns a new stream server interceptor for rate limiting
+func (rl *RateLimiter) StreamServerInterceptor() grpc.StreamServerInterceptor {
+	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if !rl.limiter.Allow() {
+			rl.logger.Warnw("rate limit exceeded",
+				"method", info.FullMethod,
+				"limit", rl.limiter.Limit(),
+				"burst", rl.limiter.Burst())
+			return status.Error(codes.ResourceExhausted, "rate limit exceeded")
+		}
+		return handler(srv, ss)
+	}
+}
+
 func setupGRPCServer(server *Server) *grpc.Server {
-	srv := grpc.NewServer()
+	// Create a rate limiter with 10 requests per second and burst of 20
+	rateLimiter := NewRateLimiter(10, 20, server.logger)
+
+	// Create server with the stream interceptor
+	srv := grpc.NewServer(
+		grpc.StreamInterceptor(rateLimiter.StreamServerInterceptor()),
+	)
+
 	pb.RegisterCryptoStreamServer(srv, server)
 	reflection.Register(srv)
 	return srv

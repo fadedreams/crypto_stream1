@@ -6,59 +6,59 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"os"
+	"sync"
+	"time"
 
 	pb "appwg1/grpcgen"
 	"github.com/gorilla/websocket"
-	"github.com/joho/godotenv"
 	"google.golang.org/grpc"
 )
 
 var (
-	wsURL  string
-	apiKey string
+	wsURL  = "wss://ws.coinapi.io/v1/"
+	apiKey = "C75C9189-93B0-4130-A19F-30857A08DDD5"
 )
 
+// Server struct with channels and sync primitives
 type server struct {
 	pb.UnimplementedCryptoStreamServer
 	quoteChan chan *pb.Quote
 	ackChan   chan *pb.Ack
+	mu        sync.Mutex // Mutex to protect shared resources
 }
 
+// StreamQuotes method with backpressure and synchronization
 func (s *server) StreamQuotes(empty *pb.Empty, stream pb.CryptoStream_StreamQuotesServer) error {
-	for quote := range s.quoteChan {
-		if err := stream.Send(quote); err != nil {
-			return err
+	for {
+		select {
+		case quote := <-s.quoteChan:
+			if err := stream.Send(quote); err != nil {
+				return err
+			}
+			printQuoteStatus("Sent", quote)
+
+			// Wait for acknowledgment from the client
+			ack := <-s.ackChan
+			printAckReceived(ack)
+		default:
+			// No quotes to send, you can implement some throttling or sleeping here
+			time.Sleep(100 * time.Millisecond) // Adjust based on your use case
 		}
-		printQuoteStatus("Sent", quote)
-		ack := <-s.ackChan
-		printAckReceived(ack)
 	}
-	return nil
 }
 
+// AcknowledgeQuote method
 func (s *server) AcknowledgeQuote(ctx context.Context, ack *pb.Ack) (*pb.Empty, error) {
+	s.mu.Lock() // Lock before sending to avoid race conditions
+	defer s.mu.Unlock()
 	s.ackChan <- ack
 	return &pb.Empty{}, nil
 }
 
+// Main function
 func main() {
-	// Load environment variables from the .env file
-	err := godotenv.Load()
-	if err != nil {
-		log.Fatalf("Error loading .env file")
-	}
-
-	// Get the WebSocket URL and API key from environment variables
-	wsURL = os.Getenv("WS_URL")
-	apiKey = os.Getenv("API_KEY")
-
-	if wsURL == "" || apiKey == "" {
-		log.Fatalf("WS_URL and API_KEY environment variables must be set")
-	}
-
-	quoteChan := make(chan *pb.Quote, 10)
-	ackChan := make(chan *pb.Ack)
+	quoteChan := make(chan *pb.Quote, 10) // Buffered channel for quotes
+	ackChan := make(chan *pb.Ack)         // Channel for acknowledgments
 	s := &server{quoteChan: quoteChan, ackChan: ackChan}
 
 	go func() {
@@ -80,6 +80,7 @@ func main() {
 	}
 }
 
+// Reconnect to the WebSocket and read quotes
 func reconnectWebSocket(quoteChan chan<- *pb.Quote) error {
 	ws, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err != nil {
@@ -108,7 +109,13 @@ func reconnectWebSocket(quoteChan chan<- *pb.Quote) error {
 		var data map[string]interface{}
 		if err := json.Unmarshal(message, &data); err != nil {
 			log.Printf("Failed to unmarshal message: %s", err)
-			continue
+			continue // Skip invalid data
+		}
+
+		// Validate the data before sending
+		if err := validateQuoteData(data); err != nil {
+			log.Printf("Invalid quote data: %s", err)
+			continue // Skip invalid data
 		}
 
 		if data["type"] == "quote" {
@@ -125,6 +132,15 @@ func reconnectWebSocket(quoteChan chan<- *pb.Quote) error {
 			quoteChan <- quote
 		}
 	}
+}
+
+// Function to validate quote data
+func validateQuoteData(data map[string]interface{}) error {
+	if data["type"] != "quote" {
+		return fmt.Errorf("invalid type: %v", data["type"])
+	}
+	// Add more validation as needed
+	return nil
 }
 
 func printQuoteStatus(action string, quote *pb.Quote) {

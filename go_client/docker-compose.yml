@@ -11,6 +11,13 @@ services:
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
 
+  influxdb:
+    image: influxdb
+    container_name: influxdb
+    ports:
+      - "8086:8086"  # Expose InfluxDB on port 8086
+    volumes:
+      - influxdb_data:/var/lib/influxdb  # Persist data in a Docker volume
 
 volumes:
   influxdb_data:

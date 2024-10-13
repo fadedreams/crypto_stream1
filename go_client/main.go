@@ -7,11 +7,33 @@ import (
 	"net/http"
 	"time"
 
-	pb "appwg1/grpcgen" // Adjust this import path to match your generated proto path
+	pb "appwg1/grpcgen"                           // Adjust this import path to match your generated proto path
+	"github.com/influxdata/influxdb-client-go/v2" // InfluxDB client
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
 )
+
+// Initialize InfluxDB client
+func initInfluxDB() influxdb2.Client {
+	return influxdb2.NewClient("http://localhost:8086", "esEMJBDi4oaUkBMFN0NIhUHAld0CJDLE93-S_mZRUa5oW_kJnqZZ65U-Vu3r75dB-XaiMWpbPNvtQtbMB0uQTg==") // Use your InfluxDB token
+}
+
+func writeToInfluxDB(client influxdb2.Client, quote *pb.Quote) {
+	// Create a write API
+	writeAPI := client.WriteAPI("org1", "bucket1")
+
+	// Create a point
+	p := influxdb2.NewPointWithMeasurement("quotes").
+		AddTag("symbol", quote.SymbolId).
+		AddField("ask_price", quote.AskPrice). // Updated field name
+		AddField("ask_size", quote.AskSize).   // You can also save other fields if needed
+		SetTime(time.Now())
+
+	// Write point
+	writeAPI.WritePoint(p)
+	writeAPI.Flush() // Ensure the point is sent
+}
 
 // Define metrics
 var (
@@ -56,6 +78,10 @@ func main() {
 		log.Fatal(http.ListenAndServe(":8080", nil))
 	}()
 
+	// Initialize InfluxDB client
+	influxDBClient := initInfluxDB()
+	defer influxDBClient.Close() // Ensure the client is closed
+
 	// Create the connection once outside the loop
 	conn, err := grpc.Dial("localhost:50051", grpc.WithInsecure())
 	if err != nil {
@@ -90,8 +116,10 @@ func main() {
 
 			// Record metrics for received quote
 			quoteReceivedCounter.WithLabelValues(quote.SymbolId).Inc()
-
 			printQuoteReceived(quote)
+
+			// Write quote to InfluxDB
+			writeToInfluxDB(influxDBClient, quote)
 
 			// Acknowledge the received quote
 			startTime := time.Now()

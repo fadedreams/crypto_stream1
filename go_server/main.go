@@ -19,6 +19,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/sony/gobreaker"
 	"go.uber.org/zap"
 	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
@@ -37,16 +38,6 @@ type Config struct {
 	StreamName      string
 	ConsumerName    string
 	ConsumerDurable string
-}
-
-type Server struct {
-	pb.UnimplementedCryptoStreamServer
-	js              nats.JetStreamContext
-	mu              sync.Mutex
-	config          *Config
-	websocketDialer *websocket.Dialer
-	logger          *zap.SugaredLogger
-	metrics         *Metrics
 }
 
 // RateLimiter wraps the rate limiting functionality
@@ -91,17 +82,71 @@ func NewMetrics() *Metrics {
 	}
 }
 
+type Server struct {
+	pb.UnimplementedCryptoStreamServer
+	js              nats.JetStreamContext
+	mu              sync.Mutex
+	config          *Config
+	websocketDialer *websocket.Dialer
+	logger          *zap.SugaredLogger
+	metrics         *Metrics
+	circuitBreaker  *gobreaker.CircuitBreaker
+}
+
 func NewServer(js nats.JetStreamContext, config *Config, logger *zap.SugaredLogger) *Server {
+	cb := gobreaker.NewCircuitBreaker(gobreaker.Settings{
+		Name:        "StreamQuotes",
+		MaxRequests: 5,
+		Interval:    10 * time.Second,
+		Timeout:     30 * time.Second,
+		ReadyToTrip: func(counts gobreaker.Counts) bool {
+			failureRatio := float64(counts.TotalFailures) / float64(counts.Requests)
+			return counts.Requests >= 3 && failureRatio >= 0.6
+		},
+		OnStateChange: func(name string, from gobreaker.State, to gobreaker.State) {
+			logger.Infow("Circuit breaker state changed", "name", name, "from", from, "to", to)
+		},
+	})
+
 	return &Server{
 		js:              js,
 		config:          config,
 		websocketDialer: websocket.DefaultDialer,
 		logger:          logger,
 		metrics:         NewMetrics(),
+		circuitBreaker:  cb,
 	}
 }
 
 func (s *Server) StreamQuotes(empty *pb.Empty, stream pb.CryptoStream_StreamQuotesServer) error {
+	for {
+		_, err := s.circuitBreaker.Execute(func() (interface{}, error) {
+			return nil, s.streamQuotesInternal(stream)
+		})
+
+		if err != nil {
+			s.logger.Warnw("Circuit breaker tripped, using fallback", "error", err)
+			if fallbackErr := s.fallbackStreamQuotes(stream); fallbackErr != nil {
+				s.logger.Errorw("Fallback mechanism failed", "error", fallbackErr)
+				return fallbackErr
+			}
+		} else {
+			// If we've successfully completed streamQuotesInternal, we can exit
+			return nil
+		}
+
+		// Check if the context is done before attempting to reconnect
+		// If stream.Context().Err() returns an error, it means that the context is done, either because the client has disconnected, canceled the request, or the server has shut down. There's no point in attempting to reconnect to the WebSocket or continue streaming in such cases.
+		if stream.Context().Err() != nil {
+			return stream.Context().Err()
+		}
+
+		s.logger.Info("Attempting to reconnect to main service...")
+		time.Sleep(5 * time.Second) // Wait before retrying
+	}
+}
+
+func (s *Server) streamQuotesInternal(stream pb.CryptoStream_StreamQuotesServer) error {
 	sub, err := s.js.PullSubscribe(s.config.StreamName, s.config.ConsumerName)
 	if err != nil {
 		s.logger.Errorw("error subscribing to stream", "stream", s.config.StreamName, "error", err)
@@ -112,7 +157,7 @@ func (s *Server) StreamQuotes(empty *pb.Empty, stream pb.CryptoStream_StreamQuot
 		msgs, err := sub.Fetch(10, nats.MaxWait(time.Second))
 		if err != nil && err != nats.ErrTimeout {
 			s.logger.Errorw("error fetching messages", "error", err)
-			continue
+			return err
 		}
 
 		for _, msg := range msgs {
@@ -126,7 +171,7 @@ func (s *Server) StreamQuotes(empty *pb.Empty, stream pb.CryptoStream_StreamQuot
 			if err := stream.Send(&quote); err != nil {
 				s.logger.Errorw("error sending quote", "error", err)
 				msg.Nak()
-				continue
+				return err
 			}
 
 			msg.Ack()
@@ -135,7 +180,45 @@ func (s *Server) StreamQuotes(empty *pb.Empty, stream pb.CryptoStream_StreamQuot
 		}
 
 		if stream.Context().Err() != nil {
-			return nil
+			return stream.Context().Err()
+		}
+	}
+}
+
+func (s *Server) fallbackStreamQuotes(stream pb.CryptoStream_StreamQuotesServer) error {
+	s.logger.Warn("Using fallback mechanism for StreamQuotes")
+	fallbackQuote := &pb.Quote{
+		Type:         "quote",
+		SymbolId:     "FALLBACK_BTC/USD",
+		AskPrice:     50000.0,
+		AskSize:      1.0,
+		BidPrice:     49900.0,
+		BidSize:      1.0,
+		TimeCoinapi:  time.Now().UTC().Format(time.RFC3339),
+		TimeExchange: time.Now().UTC().Format(time.RFC3339),
+	}
+
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			if err := stream.Send(fallbackQuote); err != nil {
+				s.logger.Errorw("error sending fallback quote", "error", err)
+				return err
+			}
+			s.metrics.QuotesSent.Inc()
+			s.logger.Infow("fallback quote sent", "quote", fallbackQuote)
+
+			// Check if the circuit is closed and we can return to normal operation
+			if s.circuitBreaker.State() == gobreaker.StateClosed {
+				s.logger.Info("Circuit closed, returning to normal operation")
+				return nil
+			}
+
+		case <-stream.Context().Done():
+			return stream.Context().Err()
 		}
 	}
 }

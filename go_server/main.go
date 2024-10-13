@@ -28,30 +28,46 @@ var (
 
 type server struct {
 	pb.UnimplementedCryptoStreamServer
-	nc *nats.Conn
+	js nats.JetStreamContext
 	mu sync.Mutex
 }
 
 func (s *server) StreamQuotes(empty *pb.Empty, stream pb.CryptoStream_StreamQuotesServer) error {
-	sub, err := s.nc.Subscribe("quotes", func(msg *nats.Msg) {
-		var quote pb.Quote
-		if err := json.Unmarshal(msg.Data, &quote); err != nil {
-			log.Printf("Error unmarshaling quote: %v", err)
-			return
-		}
-		if err := stream.Send(&quote); err != nil {
-			log.Printf("Error sending quote: %v", err)
-			return
-		}
-		printQuoteStatus("Sent", &quote)
-	})
+	// Create subscription without the Durable option
+	sub, err := s.js.PullSubscribe("QUOTES", "crypto-stream-consumer")
 	if err != nil {
-		return fmt.Errorf("error subscribing to quotes: %v", err)
+		return fmt.Errorf("error subscribing to QUOTES: %v", err)
 	}
-	defer sub.Unsubscribe()
 
-	<-stream.Context().Done()
-	return nil
+	for {
+		msgs, err := sub.Fetch(10, nats.MaxWait(time.Second))
+		if err != nil && err != nats.ErrTimeout {
+			log.Printf("Error fetching messages: %v", err)
+			continue
+		}
+
+		for _, msg := range msgs {
+			var quote pb.Quote
+			if err := json.Unmarshal(msg.Data, &quote); err != nil {
+				log.Printf("Error unmarshaling quote: %v", err)
+				msg.Nak()
+				continue
+			}
+
+			if err := stream.Send(&quote); err != nil {
+				log.Printf("Error sending quote: %v", err)
+				msg.Nak()
+				continue
+			}
+
+			msg.Ack()
+			printQuoteStatus("Sent", &quote)
+		}
+
+		if stream.Context().Err() != nil {
+			return nil
+		}
+	}
 }
 
 func (s *server) AcknowledgeQuote(ctx context.Context, ack *pb.Ack) (*pb.Empty, error) {
@@ -63,18 +79,59 @@ func (s *server) AcknowledgeQuote(ctx context.Context, ack *pb.Ack) (*pb.Empty, 
 
 func main() {
 	// Connect to NATS
-	nc, err := nats.Connect("nats://localhost:4222")
-	// nc, err := nats.Connect("nats://nats:4222")
-	if err != nil {
-		log.Fatalf("Error connecting to NATS: %v", err)
+	natsURLs := []string{
+		"nats://localhost:4222",
+		"nats://nats:4222",
+	}
+
+	var nc *nats.Conn
+	var err error
+
+	for _, url := range natsURLs {
+		nc, err = nats.Connect(url)
+		if err == nil {
+			log.Printf("Connected to NATS at %s", url)
+			break
+		}
+		log.Printf("Failed to connect to NATS at %s: %v", url, err)
+	}
+
+	if nc == nil {
+		log.Fatalf("Failed to connect to any NATS server")
 	}
 	defer nc.Close()
 
-	s := &server{nc: nc}
+	// Create JetStream context
+	js, err := nc.JetStream()
+	if err != nil {
+		log.Fatalf("Error creating JetStream context: %v", err)
+	}
+
+	// Create or get the stream
+	_, err = js.AddStream(&nats.StreamConfig{
+		Name:     "CRYPTO_QUOTES",
+		Subjects: []string{"QUOTES"},
+		Storage:  nats.MemoryStorage,
+	})
+	if err != nil {
+		log.Fatalf("Error creating stream: %v", err)
+	}
+
+	// Create or get the consumer with a single durable configuration
+	_, err = js.AddConsumer("CRYPTO_QUOTES", &nats.ConsumerConfig{
+		Durable:       "crypto-stream-durable",
+		AckPolicy:     nats.AckExplicitPolicy,
+		DeliverPolicy: nats.DeliverAllPolicy,
+	})
+	if err != nil {
+		log.Fatalf("Error creating consumer: %v", err)
+	}
+
+	s := &server{js: js}
 
 	// Start WebSocket connection in a separate goroutine
 	go func() {
-		if err := reconnectWebSocket(nc); err != nil {
+		if err := reconnectWebSocket(js); err != nil {
 			log.Fatalf("Error in WebSocket: %v", err)
 		}
 	}()
@@ -134,7 +191,7 @@ func main() {
 	log.Println("gRPC server has stopped")
 }
 
-func reconnectWebSocket(nc *nats.Conn) error {
+func reconnectWebSocket(js nats.JetStreamContext) error {
 	const (
 		maxRetries     = 5
 		baseRetryDelay = 2 * time.Second
@@ -206,7 +263,8 @@ func reconnectWebSocket(nc *nats.Conn) error {
 					continue
 				}
 
-				if err := nc.Publish("quotes", quoteJSON); err != nil {
+				_, err = js.Publish("QUOTES", quoteJSON)
+				if err != nil {
 					log.Printf("Error publishing quote to NATS: %v", err)
 				}
 			}

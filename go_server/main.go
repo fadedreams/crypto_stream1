@@ -1,20 +1,22 @@
 package main
 
 import (
-	"context" // Import context package
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net"
+	"os"
 
-	pb "appwg1/grpcgen" // Adjust this import path to match your generated proto path
+	pb "appwg1/grpcgen"
 	"github.com/gorilla/websocket"
+	"github.com/joho/godotenv"
 	"google.golang.org/grpc"
 )
 
 var (
-	wsURL  = "wss://ws.coinapi.io/v1/"
-	apiKey = "C75C9189-93B0-4130-A19F-30857A08DDD5"
+	wsURL  string
+	apiKey string
 )
 
 type server struct {
@@ -28,24 +30,35 @@ func (s *server) StreamQuotes(empty *pb.Empty, stream pb.CryptoStream_StreamQuot
 		if err := stream.Send(quote); err != nil {
 			return err
 		}
-		printQuoteStatus("Sent", quote) // Print when quote is sent
-
-		// Wait for acknowledgment from the client
+		printQuoteStatus("Sent", quote)
 		ack := <-s.ackChan
-		printAckReceived(ack) // Print acknowledgment received
+		printAckReceived(ack)
 	}
 	return nil
 }
 
 func (s *server) AcknowledgeQuote(ctx context.Context, ack *pb.Ack) (*pb.Empty, error) {
-	// Forward the acknowledgment to the ackChan
 	s.ackChan <- ack
-	return &pb.Empty{}, nil // Return an Empty message and nil error
+	return &pb.Empty{}, nil
 }
 
 func main() {
-	quoteChan := make(chan *pb.Quote, 10) // Buffered channel for backpressure
-	ackChan := make(chan *pb.Ack)         // Channel for acknowledgments
+	// Load environment variables from the .env file
+	err := godotenv.Load()
+	if err != nil {
+		log.Fatalf("Error loading .env file")
+	}
+
+	// Get the WebSocket URL and API key from environment variables
+	wsURL = os.Getenv("WS_URL")
+	apiKey = os.Getenv("API_KEY")
+
+	if wsURL == "" || apiKey == "" {
+		log.Fatalf("WS_URL and API_KEY environment variables must be set")
+	}
+
+	quoteChan := make(chan *pb.Quote, 10)
+	ackChan := make(chan *pb.Ack)
 	s := &server{quoteChan: quoteChan, ackChan: ackChan}
 
 	go func() {
@@ -74,7 +87,6 @@ func reconnectWebSocket(quoteChan chan<- *pb.Quote) error {
 	}
 	defer ws.Close()
 
-	// Send the hello message to authenticate
 	helloMessage := map[string]interface{}{
 		"type":                      "hello",
 		"apikey":                    apiKey,

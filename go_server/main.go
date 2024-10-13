@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"os"
@@ -17,6 +16,10 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/improbable-eng/grpc-web/go/grpcweb"
 	"github.com/nats-io/nats.go"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 )
@@ -27,6 +30,7 @@ type Config struct {
 	NatsUrls        []string
 	GrpcPort        string
 	GrpcWebPort     string
+	PrometheusPort  string
 	StreamName      string
 	ConsumerName    string
 	ConsumerDurable string
@@ -38,45 +42,74 @@ type Server struct {
 	mu              sync.Mutex
 	config          *Config
 	websocketDialer *websocket.Dialer
+	logger          *zap.SugaredLogger
+	metrics         *Metrics
 }
 
-func NewServer(js nats.JetStreamContext, config *Config) *Server {
+type Metrics struct {
+	QuotesReceived      prometheus.Counter
+	QuotesSent          prometheus.Counter
+	WebSocketReconnects prometheus.Counter
+}
+
+func NewMetrics() *Metrics {
+	return &Metrics{
+		QuotesReceived: promauto.NewCounter(prometheus.CounterOpts{
+			Name: "quotes_received_total",
+			Help: "The total number of quotes received from WebSocket",
+		}),
+		QuotesSent: promauto.NewCounter(prometheus.CounterOpts{
+			Name: "quotes_sent_total",
+			Help: "The total number of quotes sent to gRPC clients",
+		}),
+		WebSocketReconnects: promauto.NewCounter(prometheus.CounterOpts{
+			Name: "websocket_reconnects_total",
+			Help: "The total number of WebSocket reconnection attempts",
+		}),
+	}
+}
+
+func NewServer(js nats.JetStreamContext, config *Config, logger *zap.SugaredLogger) *Server {
 	return &Server{
 		js:              js,
 		config:          config,
 		websocketDialer: websocket.DefaultDialer,
+		logger:          logger,
+		metrics:         NewMetrics(),
 	}
 }
 
 func (s *Server) StreamQuotes(empty *pb.Empty, stream pb.CryptoStream_StreamQuotesServer) error {
 	sub, err := s.js.PullSubscribe(s.config.StreamName, s.config.ConsumerName)
 	if err != nil {
+		s.logger.Errorw("error subscribing to stream", "stream", s.config.StreamName, "error", err)
 		return fmt.Errorf("error subscribing to %s: %v", s.config.StreamName, err)
 	}
 
 	for {
 		msgs, err := sub.Fetch(10, nats.MaxWait(time.Second))
 		if err != nil && err != nats.ErrTimeout {
-			log.Printf("Error fetching messages: %v", err)
+			s.logger.Errorw("error fetching messages", "error", err)
 			continue
 		}
 
 		for _, msg := range msgs {
 			var quote pb.Quote
 			if err := json.Unmarshal(msg.Data, &quote); err != nil {
-				log.Printf("Error unmarshaling quote: %v", err)
+				s.logger.Errorw("error unmarshaling quote", "error", err)
 				msg.Nak()
 				continue
 			}
 
 			if err := stream.Send(&quote); err != nil {
-				log.Printf("Error sending quote: %v", err)
+				s.logger.Errorw("error sending quote", "error", err)
 				msg.Nak()
 				continue
 			}
 
 			msg.Ack()
-			printQuoteStatus("Sent", &quote)
+			s.metrics.QuotesSent.Inc()
+			s.logger.Infow("quote sent", "quote", quote)
 		}
 
 		if stream.Context().Err() != nil {
@@ -88,7 +121,7 @@ func (s *Server) StreamQuotes(empty *pb.Empty, stream pb.CryptoStream_StreamQuot
 func (s *Server) AcknowledgeQuote(ctx context.Context, ack *pb.Ack) (*pb.Empty, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	printAckReceived(ack)
+	s.logger.Infow("quote acknowledged", "ack", ack)
 	return &pb.Empty{}, nil
 }
 
@@ -102,18 +135,19 @@ func (s *Server) reconnectWebSocket() error {
 	for {
 		ws, _, err := s.websocketDialer.Dial(s.config.WSUrl, nil)
 		if err != nil {
-			log.Printf("Failed to connect to WebSocket: %v", err)
+			s.logger.Errorw("failed to connect to WebSocket", "error", err)
 			if retryCount >= maxRetries {
 				return fmt.Errorf("max retries reached, unable to connect to WebSocket")
 			}
 			time.Sleep(baseRetryDelay * (1 << retryCount))
 			retryCount++
+			s.metrics.WebSocketReconnects.Inc()
 			continue
 		}
 		defer ws.Close()
 		retryCount = 0
 
-		log.Println("Connected to WebSocket")
+		s.logger.Info("connected to WebSocket")
 
 		helloMessage := map[string]interface{}{
 			"type":                      "hello",
@@ -124,25 +158,25 @@ func (s *Server) reconnectWebSocket() error {
 		}
 
 		if err := ws.WriteJSON(helloMessage); err != nil {
-			log.Printf("Failed to send hello message: %v", err)
+			s.logger.Errorw("failed to send hello message", "error", err)
 			continue
 		}
 
 		for {
 			_, message, err := ws.ReadMessage()
 			if err != nil {
-				log.Printf("WebSocket read error: %v", err)
+				s.logger.Errorw("WebSocket read error", "error", err)
 				break
 			}
 
 			var data map[string]interface{}
 			if err := json.Unmarshal(message, &data); err != nil {
-				log.Printf("Failed to unmarshal message: %v", err)
+				s.logger.Errorw("failed to unmarshal message", "error", err)
 				continue
 			}
 
 			if err := validateQuoteData(data); err != nil {
-				log.Printf("Invalid quote data: %v", err)
+				s.logger.Errorw("invalid quote data", "error", err)
 				continue
 			}
 
@@ -160,21 +194,24 @@ func (s *Server) reconnectWebSocket() error {
 
 				quoteJSON, err := json.Marshal(quote)
 				if err != nil {
-					log.Printf("Error marshaling quote: %v", err)
+					s.logger.Errorw("error marshaling quote", "error", err)
 					continue
 				}
 
 				_, err = s.js.Publish(s.config.StreamName, quoteJSON)
 				if err != nil {
-					log.Printf("Error publishing quote to NATS: %v", err)
+					s.logger.Errorw("error publishing quote to NATS", "error", err)
+				} else {
+					s.metrics.QuotesReceived.Inc()
+					s.logger.Infow("quote received and published", "quote", quote)
 				}
 			}
 		}
 
-		log.Println("WebSocket connection lost, attempting to reconnect...")
+		s.logger.Warn("WebSocket connection lost, attempting to reconnect...")
 		retryCount++
 		if retryCount >= maxRetries {
-			log.Printf("Reached max retry attempts (%d), aborting reconnection", maxRetries)
+			s.logger.Error("reached max retry attempts, aborting reconnection")
 			return fmt.Errorf("max retries reached, unable to reconnect to WebSocket")
 		}
 
@@ -192,14 +229,6 @@ func validateQuoteData(data map[string]interface{}) error {
 	return nil
 }
 
-func printQuoteStatus(status string, quote *pb.Quote) {
-	log.Printf("%s quote: %+v", status, quote)
-}
-
-func printAckReceived(ack *pb.Ack) {
-	log.Printf("Received acknowledgment for quote: %+v", ack)
-}
-
 func main() {
 	config := &Config{
 		WSUrl:           "wss://ws.coinapi.io/v1/",
@@ -207,28 +236,33 @@ func main() {
 		NatsUrls:        []string{"nats://localhost:4222", "nats://nats:4222"},
 		GrpcPort:        ":50051",
 		GrpcWebPort:     ":8085",
+		PrometheusPort:  ":9090",
 		StreamName:      "QUOTES",
 		ConsumerName:    "crypto-stream-consumer",
 		ConsumerDurable: "crypto-stream-durable",
 	}
 
-	nc, err := connectToNATS(config.NatsUrls)
+	logger, _ := zap.NewProduction()
+	defer logger.Sync()
+	sugar := logger.Sugar()
+
+	nc, err := connectToNATS(config.NatsUrls, sugar)
 	if err != nil {
-		log.Fatalf("Failed to connect to NATS: %v", err)
+		sugar.Fatalw("failed to connect to NATS", "error", err)
 	}
 	defer nc.Close()
 
-	js, err := setupJetStream(nc, config)
+	js, err := setupJetStream(nc, config, sugar)
 	if err != nil {
-		log.Fatalf("Failed to setup JetStream: %v", err)
+		sugar.Fatalw("failed to setup JetStream", "error", err)
 	}
 
-	server := NewServer(js, config)
+	server := NewServer(js, config, sugar)
 
 	// Start WebSocket connection in a separate goroutine
 	go func() {
 		if err := server.reconnectWebSocket(); err != nil {
-			log.Fatalf("Error in WebSocket: %v", err)
+			sugar.Fatalw("error in WebSocket", "error", err)
 		}
 	}()
 
@@ -236,18 +270,27 @@ func main() {
 	grpcServer := setupGRPCServer(server)
 
 	// Start HTTP server for grpc-web
-	go startGRPCWebServer(grpcServer, config.GrpcWebPort)
+	go startGRPCWebServer(grpcServer, config.GrpcWebPort, sugar)
+
+	// Start Prometheus metrics server
+	go func() {
+		http.Handle("/metrics", promhttp.Handler())
+		sugar.Infof("Prometheus metrics server is running on port %s", config.PrometheusPort)
+		if err := http.ListenAndServe(config.PrometheusPort, nil); err != nil {
+			sugar.Fatalw("failed to start Prometheus metrics server", "error", err)
+		}
+	}()
 
 	// Start gRPC server
 	lis, err := net.Listen("tcp", config.GrpcPort)
 	if err != nil {
-		log.Fatalf("Failed to listen: %v", err)
+		sugar.Fatalw("failed to listen", "error", err)
 	}
 
 	go func() {
-		log.Printf("gRPC server is running on port %s", config.GrpcPort)
+		sugar.Infof("gRPC server is running on port %s", config.GrpcPort)
 		if err := grpcServer.Serve(lis); err != nil {
-			log.Fatalf("Failed to serve: %v", err)
+			sugar.Fatalw("failed to serve", "error", err)
 		}
 	}()
 
@@ -256,28 +299,28 @@ func main() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 
 	<-quit
-	log.Println("Shutting down gRPC server...")
+	sugar.Info("shutting down gRPC server...")
 	grpcServer.GracefulStop()
-	log.Println("gRPC server has stopped")
+	sugar.Info("gRPC server has stopped")
 }
 
-func connectToNATS(urls []string) (*nats.Conn, error) {
+func connectToNATS(urls []string, logger *zap.SugaredLogger) (*nats.Conn, error) {
 	var nc *nats.Conn
 	var err error
 
 	for _, url := range urls {
 		nc, err = nats.Connect(url)
 		if err == nil {
-			log.Printf("Connected to NATS at %s", url)
+			logger.Infow("connected to NATS", "url", url)
 			return nc, nil
 		}
-		log.Printf("Failed to connect to NATS at %s: %v", url, err)
+		logger.Errorw("failed to connect to NATS", "url", url, "error", err)
 	}
 
 	return nil, fmt.Errorf("failed to connect to any NATS server")
 }
 
-func setupJetStream(nc *nats.Conn, config *Config) (nats.JetStreamContext, error) {
+func setupJetStream(nc *nats.Conn, config *Config, logger *zap.SugaredLogger) (nats.JetStreamContext, error) {
 	js, err := nc.JetStream()
 	if err != nil {
 		return nil, fmt.Errorf("error creating JetStream context: %v", err)
@@ -303,6 +346,7 @@ func setupJetStream(nc *nats.Conn, config *Config) (nats.JetStreamContext, error
 		return nil, fmt.Errorf("error creating consumer: %v", err)
 	}
 
+	logger.Info("JetStream setup completed successfully")
 	return js, nil
 }
 
@@ -313,7 +357,7 @@ func setupGRPCServer(server *Server) *grpc.Server {
 	return srv
 }
 
-func startGRPCWebServer(grpcServer *grpc.Server, port string) {
+func startGRPCWebServer(grpcServer *grpc.Server, port string, logger *zap.SugaredLogger) {
 	wrapped := grpcweb.WrapServer(grpcServer)
 
 	httpServer := &http.Server{
@@ -334,8 +378,8 @@ func startGRPCWebServer(grpcServer *grpc.Server, port string) {
 			}
 		}),
 	}
-	log.Printf("gRPC-Web server is running on port %s", port)
+	logger.Infof("gRPC-Web server is running on port %s", port)
 	if err := httpServer.ListenAndServe(); err != nil {
-		log.Fatalf("Failed to serve gRPC-Web: %v", err)
+		logger.Fatalw("failed to serve gRPC-Web", "error", err)
 	}
 }

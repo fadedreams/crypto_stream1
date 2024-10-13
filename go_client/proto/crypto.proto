@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package crypto;
+
+option go_package = "appwg1/grpcgen";
+
+service CryptoStream {
+    rpc StreamQuotes(Empty) returns (stream Quote);
+}
+
+message Empty {}
+
+message Quote {
+    string type = 1; // e.g., "quote"
+    string symbol_id = 2;
+    double ask_price = 3;
+    double ask_size = 4;
+    double bid_price = 5;
+    double bid_size = 6;
+    string time_coinapi = 7; // Timestamp from CoinAPI
+    string time_exchange = 8; // Timestamp from the exchange
+}

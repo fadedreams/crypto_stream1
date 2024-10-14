@@ -8,28 +8,32 @@ scrape_configs:
 
   - job_name: 'influxdb'
     static_configs:
-      - targets: ['localhost:8086']  # Scraping InfluxDB
+      - targets: ['influxdb:8086']  # Scraping InfluxDB
 
-  # - job_name: 'grpc_server'
+  - job_name: 'go_server'
+    static_configs:
+      - targets: ['go_server:50051']  # Scraping gRPC server
+
+  - job_name: 'go_client'
+    static_configs:
+      - targets: ['go_client:8080']  # Scraping Go client
+
+  # - job_name: 'grpc_react_client'
   #   static_configs:
-  #     - targets: ['grpc_server:50051']  # Scraping gRPC server
+  #     - targets: ['grpc_react_client:3000']  # Scraping React client
 
-  - job_name: 'grpc_react_client'
-    static_configs:
-      - targets: ['grpc_react_client:3000']  # Scraping React client
+  # - job_name: 'grpc_vue_client'
+  #   static_configs:
+  #     - targets: ['grpc_vue_client:8080']  # Scraping Vue client
 
-  - job_name: 'grpc_vue_client'
-    static_configs:
-      - targets: ['grpc_vue_client:8080']  # Scraping Vue client
+  # - job_name: 'node_client'
+  #   static_configs:
+  #     - targets: ['node_client:3000']  # Scraping Node.js client
 
-  - job_name: 'node_client'
-    static_configs:
-      - targets: ['node_client:3000']  # Scraping Node.js client
+  # - job_name: 'python_client'
+  #   static_configs:
+  #     - targets: ['python_client:5000']  # Assuming Python client runs on port 5000
 
-  - job_name: 'python_client'
-    static_configs:
-      - targets: ['python_client:5000']  # Assuming Python client runs on port 5000
-
-  - job_name: 'rust_client'
-    static_configs:
-      - targets: ['rust_client:9091']  # Assuming Rust client runs on port 9091
+  # - job_name: 'rust_client'
+  #   static_configs:
+  #     - targets: ['rust_client:9091']  # Assuming Rust client runs on port 9091

@@ -32,17 +32,27 @@ services:
     volumes:
       - nats_data:/data
 
-  go_server1:
+  go_server:
     build:
       context: ./go_server
       dockerfile: Dockerfile
-    container_name: go_server1
+    container_name: go_server
     ports:
       - "50051:50051"
       - "8085:8085"
       - "9091:9091"
     depends_on:
       - nats
+
+  go_client:
+    build:
+      context: ./go_client
+      dockerfile: Dockerfile
+    container_name: go_client
+    ports:
+      - "8080:8080"  # Adjust the port as needed
+    depends_on:
+      - go_server
 
 volumes:
   influxdb_data:

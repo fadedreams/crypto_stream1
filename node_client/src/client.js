@@ -5,6 +5,10 @@ import protoLoader from '@grpc/proto-loader';
 import { InfluxDB, Point } from '@influxdata/influxdb-client';
 import promClient from 'prom-client';
 import http from 'http';
+import dotenv from 'dotenv';
+
+// Load environment variables from .env file
+dotenv.config();
 
 // Get the directory name of the current module
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -22,16 +26,14 @@ const packageDefinition = protoLoader.loadSync(PROTO_PATH, {
 const cryptoProto = grpc.loadPackageDefinition(packageDefinition).crypto;
 
 // Create a gRPC client
-const client = new cryptoProto.CryptoStream('localhost:50051', grpc.credentials.createInsecure());
+const client = new cryptoProto.CryptoStream(process.env.GRPC_TARGET, grpc.credentials.createInsecure());
 
 // InfluxDB configuration
-const url = 'http://localhost:8086';
-const token = 'esEMJBDi4oaUkBMFN0NIhUHAld0CJDLE93-S_mZRUa5oW_kJnqZZ65U-Vu3r75dB-XaiMWpbPNvtQtbMB0uQTg==';
-const org = 'org1';
-const bucket = 'bucket1';
-
-const influxDB = new InfluxDB({ url, token });
-const writeApi = influxDB.getWriteApi(org, bucket);
+const influxDB = new InfluxDB({
+    url: process.env.INFLUXDB_URL,
+    token: process.env.INFLUXDB_TOKEN
+});
+const writeApi = influxDB.getWriteApi(process.env.INFLUXDB_ORG, process.env.INFLUXDB_BUCKET);
 
 // Prometheus configuration
 const register = new promClient.Registry();
@@ -136,7 +138,7 @@ const server = http.createServer(async (req, res) => {
     }
 });
 
-const PORT = 3000;
+const PORT = process.env.PROMETHEUS_PORT;
 server.listen(PORT, () => {
     console.log(`Prometheus metrics server listening on port ${PORT}`);
 });

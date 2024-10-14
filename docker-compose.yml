@@ -24,7 +24,7 @@ services:
     ports:
       - "4222:4222"
       - "8222:8222"
-    command: 
+    command:
       - "--jetstream"
       - "--store_dir=/data"
       - "--port=4222"
@@ -32,14 +32,17 @@ services:
     volumes:
       - nats_data:/data
 
-  # app:
-  #   build: .
-  #   container_name: app
-  #   ports:
-  #     - "50051:50051"
-  #     - "8085:8085"
-  #   depends_on:
-  #     - nats
+  go_server1:
+    build:
+      context: ./go_server
+      dockerfile: Dockerfile
+    container_name: go_server1
+    ports:
+      - "50051:50051"
+      - "8085:8085"
+      - "9091:9091"
+    depends_on:
+      - nats
 
 volumes:
   influxdb_data:

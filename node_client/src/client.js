@@ -1,9 +1,14 @@
-
+import path from 'path';
+import { fileURLToPath } from 'url';
 import grpc from 'grpc';
 import protoLoader from '@grpc/proto-loader';
 
-// Load the protobuf
-const PROTO_PATH = './proto/crypto.proto';
+// Get the directory name of the current module
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// Construct the path to the proto file
+const PROTO_PATH = path.join(__dirname, 'proto', 'crypto.proto');
+
 const packageDefinition = protoLoader.loadSync(PROTO_PATH, {
     keepCase: true,
     longs: String,
@@ -36,4 +41,3 @@ const streamQuotes = () => {
 
 // Start streaming quotes
 streamQuotes();
-

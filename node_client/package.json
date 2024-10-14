@@ -1,0 +1,11 @@
+{
+  "name": "node_client",
+  "version": "1.0.0",
+  "description": "a grpc client for go_server",
+  "main": "client.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "author": "fadedreams7@gmail.com",
+  "license": "ISC"
+}

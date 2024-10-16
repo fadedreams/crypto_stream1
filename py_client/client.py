@@ -1,6 +1,6 @@
 import grpc
-import crypto_pb2
-import crypto_pb2_grpc
+from proto import crypto_pb2
+from proto import crypto_pb2_grpc
 import time
 import logging
 from prometheus_client import start_http_server, Counter, Histogram
@@ -8,16 +8,23 @@ from influxdb_client import InfluxDBClient, Point
 from influxdb_client.client.write_api import SYNCHRONOUS
 
 # Set up logging
-logging.basicConfig(level=logging.INFO,
-                    format='%(asctime)s - %(levelname)s - %(message)s')
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
+)
 
 # Prometheus metrics
-QUOTES_RECEIVED = Counter('quotes_received_total',
-                          'Total number of quotes received', ['symbol'])
+QUOTES_RECEIVED = Counter(
+    "quotes_received_total", "Total number of quotes received", ["symbol"]
+)
 ACKNOWLEDGMENTS_SENT = Counter(
-    'acknowledgments_sent_total', 'Total number of acknowledgments sent', ['symbol'])
+    "acknowledgments_sent_total", "Total number of acknowledgments sent", [
+        "symbol"]
+)
 QUOTE_PROCESSING_DURATION = Histogram(
-    'quote_processing_duration_seconds', 'Duration of quote processing in seconds', ['symbol'])
+    "quote_processing_duration_seconds",
+    "Duration of quote processing in seconds",
+    ["symbol"],
+)
 
 # InfluxDB configuration
 INFLUXDB_URL = "http://localhost:8086"
@@ -26,7 +33,8 @@ INFLUXDB_ORG = "org1"
 INFLUXDB_BUCKET = "bucket1"
 
 influxdb_client = InfluxDBClient(
-    url=INFLUXDB_URL, token=INFLUXDB_TOKEN, org=INFLUXDB_ORG)
+    url=INFLUXDB_URL, token=INFLUXDB_TOKEN, org=INFLUXDB_ORG
+)
 write_api = influxdb_client.write_api(write_options=SYNCHRONOUS)
 
 
@@ -38,7 +46,7 @@ def run():
     while True:
         try:
             logging.info("Attempting to connect to gRPC server...")
-            with grpc.insecure_channel('localhost:50051') as channel:
+            with grpc.insecure_channel("localhost:50051") as channel:
                 stub = crypto_pb2_grpc.CryptoStreamStub(channel)
                 logging.info(
                     "Connected to gRPC server. Starting to stream quotes...")
@@ -54,7 +62,8 @@ def run():
                         logging.info(f"Received {counter} quotes so far")
                     if counter >= 2000:
                         logging.warning(
-                            f"Reached {counter} quotes. This is where the previous run stopped.")
+                            f"Reached {counter} quotes. This is where the previous run stopped."
+                        )
 
         except grpc.RpcError as e:
             if e.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
@@ -79,13 +88,15 @@ def process_quote(quote, stub, counter):
 
     # Write to InfluxDB
     try:
-        point = Point("crypto_quote") \
-            .tag("symbolId", quote.symbol_id) \
-            .field("ask_price", float(quote.ask_price)) \
-            .field("ask_size", float(quote.ask_size)) \
-            .field("bid_price", float(quote.bid_price)) \
-            .field("bid_size", float(quote.bid_size)) \
+        point = (
+            Point("crypto_quote")
+            .tag("symbolId", quote.symbol_id)
+            .field("ask_price", float(quote.ask_price))
+            .field("ask_size", float(quote.ask_size))
+            .field("bid_price", float(quote.bid_price))
+            .field("bid_size", float(quote.bid_size))
             .time(quote.time_coinapi)
+        )
 
         write_api.write(bucket=INFLUXDB_BUCKET, record=point)
         logging.debug(f"Quote #{counter} written to InfluxDB")
@@ -109,5 +120,5 @@ def print_quote_received(quote):
     logging.info(f"Received Quote: {quote}")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     run()

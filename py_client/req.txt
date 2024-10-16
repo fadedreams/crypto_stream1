@@ -1,0 +1,11 @@
+certifi==2024.8.30
+grpcio==1.66.2
+grpcio-tools==1.66.2
+influxdb-client==1.46.0
+prometheus_client==0.21.0
+protobuf==5.28.2
+python-dateutil==2.9.0.post0
+reactivex==4.0.4
+six==1.16.0
+typing_extensions==4.12.2
+urllib3==2.2.3

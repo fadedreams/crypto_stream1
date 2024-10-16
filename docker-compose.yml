@@ -1,4 +1,5 @@
 version: '3.8'
+
 services:
   prometheus:
     image: prom/prometheus
@@ -54,6 +55,34 @@ services:
     depends_on:
       - go_server
 
+  py_client:
+    build:
+      context: ./py_client
+      dockerfile: Dockerfile
+    container_name: py_client
+    ports:
+      - "8000:8000"  # Prometheus metrics server port
+    depends_on:
+      - go_server
+      - influxdb
+    environment:
+      - INFLUXDB_URL=http://influxdb:8086
+      - INFLUXDB_TOKEN=${INFLUXDB_TOKEN}
+      - INFLUXDB_ORG=${INFLUXDB_ORG}
+      - INFLUXDB_BUCKET=${INFLUXDB_BUCKET}
+      - LOGGING_LEVEL=${LOGGING_LEVEL}
+
+  node_client:
+    build:
+      context: ./node_client
+      dockerfile: Dockerfile
+    container_name: node_client
+    ports:
+      - "8081:8081"  # Adjust the port as needed
+    depends_on:
+      - go_server
+
 volumes:
   influxdb_data:
   nats_data:
+
